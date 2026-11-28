@@ -377,6 +377,48 @@ async def search(query: str) -> dict | None:
     return res
 
 
+# ---------------- autoplay: related songs ----------------
+def _related_once(seed: str, exclude: set[str], cookie: Cookie | None) -> dict | None:
+    with _ydl({"extract_flat": True}, cookie) as y:
+        info = y.extract_info(f"ytsearch15:{seed} similar songs", download=False)
+    cands = []
+    for e in (info.get("entries") or []):
+        if not e:
+            continue
+        url = e.get("url") or e.get("webpage_url")
+        if url and not url.startswith("http"):
+            url = f"https://www.youtube.com/watch?v={e['id']}"
+        if not url:
+            continue
+        title = e.get("title") or ""
+        if songtools.song_key(url) in exclude or songtools.title_key(songtools.clean_title(title)) in exclude:
+            continue
+        if _BAD_RE.search(title.lower()):
+            continue
+        dur = e.get("duration") or 0
+        if dur and (dur < 60 or dur > min(MAX_DURATION, 600)):  # mix / podcast / short clip = no
+            continue
+        cands.append((_score(seed, e), {"title": songtools.clean_title(title) or title,
+                                        "page": url, "duration": dur or None}))
+    if not cands:
+        return None
+    cands.sort(key=lambda c: c[0], reverse=True)
+    return random.choice(cands[:5])[1]
+
+
+async def related(seed: str, exclude: set[str]) -> dict | None:
+    """Autoplay: a song similar to `seed` that is not in `exclude` (song keys / title keys already played)."""
+    async def job():
+        async with _search_sem:
+            return await _in_thread(
+                lambda: _run_with_cookies(lambda c: _related_once(seed, exclude, c)))
+    try:
+        return await job()
+    except Exception as ex:
+        log.warning("related search failed: %s", ex)
+        return None
+
+
 def _remember(key: str, res: dict):
     if len(_search_cache) >= SEARCH_CACHE_MAX:
         _search_cache.pop(next(iter(_search_cache)))  # drop oldest

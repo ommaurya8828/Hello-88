@@ -1,3 +1,11 @@
+# v14 - Autoplay
+- /autoplay on|off (sirf admins) + play card par ♾ Autoplay button. ON ho to queue khatam hone / last gaana skip hone par YouTube se milta-julta gaana khud baje.
+- Pehle baje gaane repeat nahi hote. AUTOPLAY_MAX (20) gaane ke baad ruk jata hai, koi /play kare to phir chalu. AUTOPLAY_DEFAULT=1 se sab groups me default on.
+- Radio par autoplay nahi lagta. /setup me status.
+
+## Live progress bar
+- Card ke neeche buttons ke upar bar: ▶️ 1:42 ━━●─── 3:55. Har PROGRESS_GAP (10) second me khud badalta hai, pause par ⏸ dikhta hai. PROGRESS_GAP=0 se band.
+
 # v13 - is update me kya badla
 
 ## Admin panel: kharcha (cost) tracker

@@ -369,6 +369,9 @@ def buttons(chat_id: int) -> InlineKeyboardMarkup:
     ], [
         ibtn(lp, "success" if looping else "primary", callback_data="loop"),
         ibtn("⏹ Stop", "danger", callback_data="stop"),
+    ], [
+        ibtn("♾ Autoplay ON" if autoplay_on(chat_id) else "♾ Autoplay OFF",
+             "success" if autoplay_on(chat_id) else "primary", callback_data="autoplay"),
     ]]
     q = queues.get(chat_id)
     cur = q[0] if q else None
@@ -393,6 +396,30 @@ def _sc(text: str) -> str:
     return text.lower().translate(_SC)
 
 
+PROGRESS_GAP = max(5, int(os.environ.get("PROGRESS_GAP", "10")))  # seconds between bar updates (0 = off)
+PROGRESS_OFF = os.environ.get("PROGRESS_GAP", "10").strip() == "0"
+
+
+def _clock(sec) -> str:
+    sec = max(0, int(sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def progress_line(song: dict) -> str:
+    """'▶️ 1:42 ━━━●─── 3:55' (⏸ when paused). Empty if the length is unknown (live)."""
+    try:
+        dur, st = int(song.get("duration") or 0), song.get("started")
+    except (TypeError, ValueError):
+        return ""
+    if dur <= 0 or not st:
+        return ""
+    pos = min(dur, max(0.0, (song.get("paused_at") or time.time()) - st))
+    n = 14
+    i = min(n - 1, int(n * pos / dur))
+    icon = "⏸" if song.get("paused_at") else "▶️"
+    return f"{icon} {_clock(pos)} " + "━" * i + "●" + "─" * (n - 1 - i) + f" {_clock(dur)}"
+
+
 def now_playing_text(song: dict, quote: bool = True) -> str:
     """Caption under the play card. quote=True: two Telegram quote boxes (blue bar), quote=False: old plain look."""
     raw = (song.get("title") or song.get("page") or "Unknown")[:150]  # short enough that the caption never gets cut mid-tag
@@ -407,14 +434,15 @@ def now_playing_text(song: dict, quote: bool = True) -> str:
         return (f"<u><b>Started streaming</b></u>\n\n"
                 f"<b>Title:</b> {title}\n\n"
                 f"<b>Duration:</b> {fmt_dur(song.get('duration'))}\n"
-                f"<b>Requested by:</b> {by}{extra}")
+                f"<b>Requested by:</b> {by}{extra}" + (f"\n\n{progress_line(song)}" if progress_line(song) else ""))
     lines = [f"○ <b>{_sc('Title')} :</b> {title}",
              f"○ <b>{_sc('Duration')} :</b> {fmt_dur(song.get('duration'))}",
              f"○ <b>{_sc('By')} :</b> {by}"]
     if rating != "":
         lines.append(f"○ <b>{_sc('Rating')} :</b> {rating:+d}")
+    bar = progress_line(song)
     return (f"<blockquote>❖ <b>{_sc('Started')} {_sc('Streaming')}</b></blockquote>\n"
-            f"<blockquote>" + "\n".join(lines) + "</blockquote>")
+            f"<blockquote>" + "\n".join(lines) + "</blockquote>" + (f"\n{bar}" if bar else ""))
 
 
 _thumb_cache: dict[str, bytes] = {}
@@ -470,10 +498,15 @@ async def say_card(chat_id: int, song: dict, **kw):
                 bio = io.BytesIO(img)
                 bio.name = "card.jpg"
                 costs.add_egress("card", lambda: _cost_ident(song), len(img))
-                return await bot.send_photo(chat_id, bio, caption=cap[:1000], parse_mode=ParseMode.HTML, **k)
+                sent = await bot.send_photo(chat_id, bio, caption=cap[:1000], parse_mode=ParseMode.HTML, **k)
+                song["card_msg"] = (sent.chat.id, sent.id, True)  # progress_loop edits this caption
+                return sent
             except Exception as ex:
                 log.warning("play card send failed (%s %s)", type(ex).__name__, ex)
-    return await say(chat_id, plain, parse_mode=ParseMode.HTML, disable_web_page_preview=True, **kw)
+    sent = await say(chat_id, plain, parse_mode=ParseMode.HTML, disable_web_page_preview=True, **kw)
+    if sent is not None and getattr(sent, "id", None):
+        song["card_msg"] = (sent.chat.id, sent.id, False)
+    return sent
 
 
 async def is_admin(chat_id: int, user_id: int) -> bool:
@@ -888,6 +921,7 @@ async def _play_locked(chat_id: int, announce: bool = True):
             continue
         # ---- playing: the "Now playing" message is separate, its failure must not skip the song
         song["started"] = time.time()
+        _ap_note(chat_id, song)
         if song.get("radio") and song.get("lang"):
             try:
                 db.radio_count(song["lang"], song.get("mood") or "Mix", songs=1)  # admin panel: language stats
@@ -940,12 +974,53 @@ async def stop_all(chat_id: int):
     queues.pop(chat_id, None)
     loops.pop(chat_id, None)
     radio_src.pop(chat_id, None)
+    _ap_seen.pop(chat_id, None)
+    _ap_count.pop(chat_id, None)
     a = _assigned.get(chat_id)
     if a is not None:  # no assistant = nothing to leave (and no assignment gets created)
         try:
             await a.call.leave_call(chat_id)
         except Exception:
             pass
+
+
+AUTOPLAY_DEFAULT = os.environ.get("AUTOPLAY_DEFAULT", "0")  # "1" = on for groups that never chose
+AUTOPLAY_MAX = int(os.environ.get("AUTOPLAY_MAX", "20"))  # songs in a row without a human request, then stop
+_ap_seen: dict[int, list[str]] = {}  # chat -> keys of recently played songs (autoplay avoids repeats)
+_ap_count: dict[int, int] = {}  # chat -> autoplay songs in a row
+
+
+def autoplay_on(chat_id: int) -> bool:
+    return _setting_on(chat_id, "autoplay", AUTOPLAY_DEFAULT)
+
+
+def _ap_keys(song: dict) -> list[str]:
+    return [k for k in (songtools.song_key(song.get("page")),
+                        songtools.title_key(song.get("title") or song.get("query"))) if k]
+
+
+def _ap_note(chat_id: int, song: dict):
+    seen = _ap_seen.setdefault(chat_id, [])
+    seen.extend(k for k in _ap_keys(song) if k not in seen)
+    del seen[:-60]
+
+
+async def _autoplay_next(chat_id: int, last: dict) -> dict | None:
+    """Autoplay ON and the queue ran out: a similar song to `last`, or None."""
+    if last.get("radio") or chat_id in radio_src or not autoplay_on(chat_id):
+        return None
+    if _ap_count.get(chat_id, 0) >= AUTOPLAY_MAX:
+        await say(chat_id, f"🔄 Autoplay paused after {AUTOPLAY_MAX} songs. Send /play to continue.")
+        return None
+    seed = last.get("title") or last.get("query")
+    if not seed:
+        return None
+    found = await media.related(seed, set(_ap_seen.get(chat_id, [])) | set(_ap_keys(last)))
+    if not found:
+        return None
+    _ap_count[chat_id] = _ap_count.get(chat_id, 0) + 1
+    return {"title": found["title"], "page": found["page"], "query": None,
+            "by": "🔄 Autoplay", "duration": found.get("duration"), "autoplay": True}
 
 
 async def _on_stream_end(chat_id: int, expect: dict | None = None):
@@ -958,7 +1033,11 @@ async def _on_stream_end(chat_id: int, expect: dict | None = None):
         if loops.get(chat_id):
             await _play_safe(chat_id, announce=False)
             return
-        q.pop(0)
+        ended = q.pop(0)
+        if not q:
+            nxt = await _autoplay_next(chat_id, ended)
+            if nxt and queues.get(chat_id) is q and not q:  # nobody stopped / queued meanwhile
+                q.append(nxt)
         if q:
             await _play_safe(chat_id)
         else:
@@ -966,6 +1045,54 @@ async def _on_stream_end(chat_id: int, expect: dict | None = None):
             await stop_all(chat_id)
             await say(chat_id, ("📻 Radio finished. Left the voice chat." if was_radio
                                 else "✅ Queue finished. Left the voice chat.") + "\n\n" + CMD_HINT)
+
+
+async def _refresh_card(chat_id: int, song: dict):
+    cm = song.get("card_msg")
+    if not cm:
+        return
+    cid, mid, photo = cm
+    quote_try = (now_playing_text(song), now_playing_text(song, quote=False))
+    if song.get("pg_text") == quote_try[0]:
+        return  # nothing changed (paused / same second)
+    for n, txt in enumerate((quote_try[0], quote_try[1], quote_try[1])):
+        kb = buttons(chat_id) if n < 2 else _unstyled(buttons(chat_id))  # last try: buttons without colours
+        try:
+            if photo:
+                await bot.edit_message_caption(cid, mid, txt[:1000], parse_mode=ParseMode.HTML,
+                                               reply_markup=kb)
+            else:
+                await bot.edit_message_text(cid, mid, txt, parse_mode=ParseMode.HTML,
+                                            disable_web_page_preview=True, reply_markup=kb)
+            song["pg_text"] = quote_try[0]
+            return
+        except Exception as ex:
+            name = type(ex).__name__
+            if "NotModified" in name:
+                song["pg_text"] = quote_try[0]
+                return
+            if "FloodWait" in name:
+                await asyncio.sleep(min(int(getattr(ex, "value", 5) or 5), 30))
+                return
+            if name in ("MessageIdInvalid", "MessageDeleteForbidden", "ChatWriteForbidden", "ChannelPrivate"):
+                song.pop("card_msg", None)  # card deleted / no access: stop editing it
+                return
+            log.debug("card refresh failed (%s %s)", name, ex)
+
+
+async def progress_loop():
+    """Every PROGRESS_GAP seconds: update the bar under every playing card (played / total time)."""
+    if PROGRESS_OFF:
+        return
+    while True:
+        await asyncio.sleep(PROGRESS_GAP)
+        for chat_id, q in list(queues.items()):
+            try:
+                if q and q[0].get("started") and q[0].get("card_msg"):
+                    await _refresh_card(chat_id, q[0])
+                    await asyncio.sleep(0.1)  # gentle on Telegram's edit limits with many groups
+            except Exception as ex:
+                log.debug("progress loop error: %s", ex)
 
 
 async def watchdog_loop():
@@ -1080,6 +1207,7 @@ HELP_TEXT = (
     "/play <i>song name or link</i> - play a song\n"
     "/pause - pause\n/resume - resume\n/skip - next song\n"
     "/stop - stop and leave\n/queue - show queue\n/loop - loop on/off\n"
+    "/autoplay on|off - ♾ play similar songs after the queue ends (admins)\n"
     "/radio - 📻 automatic trending songs (choose language + feeling, admins only)\n\n"
     "👍 Like and ⏭ Skip on radio songs help me pick better songs.\n\n"
     "<b>Admins</b>\n"
@@ -1090,7 +1218,7 @@ HELP_TEXT = (
 )
 BOT_COMMANDS = [("play", "Play a song (name or link)"), ("pause", "Pause"), ("resume", "Resume"),
                 ("skip", "Next song"), ("stop", "Stop and leave"), ("queue", "Show queue"),
-                ("loop", "Loop on/off"),
+                ("loop", "Loop on/off"), ("autoplay", "Autoplay on/off (admins)"),
                 ("radio", "Automatic trending songs"), ("setup", "Check bot setup (admins)"),
                 ("help", "All commands")]
 
@@ -1321,6 +1449,7 @@ async def _run_request(chat_id: int, query: str, link: str | None, by: str, msg_
                 "query": query, "by": by,
                 "msg_id": msg_id, "duration": found.get("duration")}
 
+    _ap_count.pop(chat_id, None)  # a person asked: autoplay counter starts again
     q = queues.setdefault(chat_id, [])
     q.append(song)
     if len(q) == 1:
@@ -1455,6 +1584,10 @@ async def do_skip(chat_id: int) -> str:
         loops[chat_id] = False
         if not q:
             _refill_radio(chat_id, q)
+        if not q:
+            nxt = await _autoplay_next(chat_id, gone)
+            if nxt and queues.get(chat_id) is q and not q:
+                q.append(nxt)
         if q:
             await _play_safe(chat_id)
             return "⏭ Skipped" + note
@@ -1590,8 +1723,9 @@ async def vc_ended(_, m: Message):
 
 # ---------------- VC: "X joined the voice chat" + "X invited Y to the voice chat" (auto-deleted) ----------------
 VC_JOIN_DEFAULT = os.environ.get("VC_JOIN_DEFAULT", "1")  # "1" = on for groups that never chose
+WELCOME_DELETE_SEC = int(os.environ.get("WELCOME_DELETE_SEC", "0"))  # welcome message delete time, 0 = never
 VC_JOIN_DELETE_SEC = int(os.environ.get("VC_JOIN_DELETE_SEC", "10"))  # "joined" message is deleted after this
-VC_INVITE_DELETE_SEC = int(os.environ.get("VC_INVITE_DELETE_SEC", "30"))  # "invited" message is deleted after this
+VC_INVITE_DELETE_SEC = int(os.environ.get("VC_INVITE_DELETE_SEC", "0"))  # "invited" message is deleted after this
 _vc_seen: dict[tuple[int, int], float] = {}  # (chat, user) -> time: same join can arrive twice
 _vc_log: dict[int, list[float]] = {}  # chat -> recent join messages (mass-join guard)
 
@@ -1667,6 +1801,8 @@ def _welcome_text(name_html: str, group: str) -> str:
 
 
 async def _delete_later(msg: Message | None, secs: int):
+    if secs <= 0:  # 0 = never delete
+        return
     await asyncio.sleep(secs)
     try:
         if msg:
@@ -1716,7 +1852,7 @@ async def _do_welcome(chat, users):
             "🎧 Open bot", "success", url=f"https://t.me/{BOT_USERNAME}?start=hi")]])
         msg = await say(chat_id, _welcome_text(names, group), parse_mode=ParseMode.HTML,
                         reply_markup=kb, disable_web_page_preview=True)
-        spawn(_delete_later(msg, 60))
+        spawn(_delete_later(msg, WELCOME_DELETE_SEC))
 
 
 @bot.on_message(filters.group & filters.new_chat_members, group=7)
@@ -1794,6 +1930,11 @@ async def vcjoin_cmd(_, m: Message):
     await _toggle_cmd(m, "vcjoin", VC_JOIN_DEFAULT, "Voice chat join/invite messages")
 
 
+@bot.on_message(filters.command("autoplay") & filters.group)
+async def autoplay_cmd(_, m: Message):
+    await _toggle_cmd(m, "autoplay", AUTOPLAY_DEFAULT, "Autoplay (similar songs after the queue ends)")
+
+
 @bot.on_message(filters.command("welcome") & filters.group)
 async def welcome_cmd(_, m: Message):
     await _toggle_cmd(m, "welcome", WELCOME_DEFAULT, "Welcome messages")
@@ -1864,6 +2005,7 @@ async def setup_cmd(_, m: Message):
     on = lambda b: "ON" if b else "OFF"
     lines += ["", f"🎙 Voice chat notices: {on(_setting_on(chat_id, 'vcnotice', VC_NOTICE_DEFAULT))} (/vcnotice)",
               f"🎧 VC join/invite messages: {on(_setting_on(chat_id, 'vcjoin', VC_JOIN_DEFAULT))} (/vcjoin)",
+              f"♾ Autoplay: {on(autoplay_on(chat_id))} (/autoplay)",
               f"👋 Welcome messages: {on(_setting_on(chat_id, 'welcome', WELCOME_DEFAULT))} (/welcome)", ""]
     if fixes:
         lines.append("<b>To fix:</b>")
@@ -2118,7 +2260,7 @@ async def like_cb(_, c: CallbackQuery):
 
 
 # ---------------- Player buttons ----------------
-@bot.on_callback_query(filters.regex(r"^(pause|resume|skip|stop|loop)$"))
+@bot.on_callback_query(filters.regex(r"^(pause|resume|skip|stop|loop|autoplay)$"))
 async def cb(_, c: CallbackQuery):
     chat_id = c.message.chat.id
     d = c.data
@@ -2139,6 +2281,11 @@ async def cb(_, c: CallbackQuery):
         elif d == "loop":
             loops[chat_id] = not loops.get(chat_id, False)
             await c.answer("Loop ON" if loops[chat_id] else "Loop OFF")
+            await c.message.edit_reply_markup(buttons(chat_id))
+        elif d == "autoplay":
+            on = not autoplay_on(chat_id)
+            db.setting_set(chat_id, "autoplay", "1" if on else "0")
+            await c.answer("Autoplay ON ✅" if on else "Autoplay OFF ⛔")
             await c.message.edit_reply_markup(buttons(chat_id))
     except Exception:
         await c.answer("Nothing is playing.", show_alert=True)
@@ -2245,6 +2392,7 @@ async def main():
     spawn(panel.cleanup_loop())
     spawn(media.evict_loop())
     spawn(watchdog_loop())
+    spawn(progress_loop())
     spawn(assistant_health_loop())
     spawn(idle_leave_loop())
     spawn(flush_loop())
